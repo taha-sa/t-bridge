@@ -29,9 +29,9 @@ pub fn transport() -> Arc<TransportConfig> {
     t.stream_receive_window(VarInt::from_u32(12 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(24 * 1024 * 1024));
     t.send_window(8 * 1024 * 1024);
-    // Pil: 20 sn'de bir canlı tut; 60 sn sessizlikte bağlantı düşmüş sayılır.
-    t.keep_alive_interval(Some(Duration::from_secs(20)));
-    t.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
+    // Pil: 15 sn'de bir canlı tut; 45 sn sessizlikte bağlantı düşmüş sayılır.
+    t.keep_alive_interval(Some(Duration::from_secs(15)));
+    t.max_idle_timeout(Some(VarInt::from_u32(45_000).into()));
     t.datagram_receive_buffer_size(Some(256 * 1024));
     t.max_concurrent_uni_streams(VarInt::from_u32(16));
     t.max_concurrent_bidi_streams(VarInt::from_u32(4));
