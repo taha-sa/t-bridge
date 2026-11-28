@@ -21,10 +21,14 @@ fn provider() -> Arc<CryptoProvider> {
 
 pub fn transport() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
-    // LAN: geniş pencereler tek akışla Wi-Fi'ı doldurur; bellek üst sınırı pencere kadardır.
-    t.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
-    t.receive_window(VarInt::from_u32(16 * 1024 * 1024));
-    t.send_window(16 * 1024 * 1024);
+    // LAN + Wi-Fi: BBR paket kaybında Cubic gibi hızı sert kırmaz; 1452 MTU ile başlar.
+    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    t.initial_mtu(1452);
+    t.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    // Geniş alıcı penceresi ve dengeli gönderim penceresi: başlangıçta UDP tamponunu taşırmaz.
+    t.stream_receive_window(VarInt::from_u32(12 * 1024 * 1024));
+    t.receive_window(VarInt::from_u32(24 * 1024 * 1024));
+    t.send_window(8 * 1024 * 1024);
     // Pil: 20 sn'de bir canlı tut; 60 sn sessizlikte bağlantı düşmüş sayılır.
     t.keep_alive_interval(Some(Duration::from_secs(20)));
     t.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));

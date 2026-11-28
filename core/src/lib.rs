@@ -95,8 +95,9 @@ impl Node {
     #[uniffi::constructor]
     pub fn new(config: NodeConfig, host: Arc<dyn Host>) -> Result<Arc<Self>, KopruError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(4);
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .thread_name("kopru-rt")
             .enable_all()
             .build()
@@ -167,6 +168,11 @@ impl Node {
     /// Yerel panodaki metni gönderir. Aynı metin tekrar gönderilmez (döngü önleme).
     pub fn send_clipboard(&self, text: String) -> bool {
         self.inner.send_clipboard(text)
+    }
+
+    /// Kullanıcının elle tetiklediği pano gönderimi: aynı metin olsa bile yeniden yollar.
+    pub fn send_clipboard_force(&self, text: String) -> bool {
+        self.inner.send_clipboard_force(text)
     }
 
     pub fn send_files(&self, files: Vec<FileSource>) -> Result<Vec<u64>, KopruError> {

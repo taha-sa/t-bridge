@@ -167,11 +167,12 @@ object Core : Host {
         }
     }
 
-    /** Panoya PC'den gelen metni yaz. (Android 10+ arka planda yazmaya izin verir; okumaya vermez.) */
+    /** Panoya PC'den gelen metni yaz. (Android 10+ arka planda yazmaya izin verir; OEM kısıtları runCatching ile yutulur.) */
     private fun setClipboard(text: String) {
         val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return
         lastClipSet = text
-        cm.setPrimaryClip(ClipData.newPlainText("T-Bridge", text))
+        runCatching { cm.setPrimaryClip(ClipData.newPlainText("T-Bridge", text)) }
+            .onFailure { Log.w(TAG, "pano yazılamadı", it) }
     }
 
     /** Uygulamanın kendi yazdığı son metin: ön plandaki dinleyici bunu geri göndermesin. */
@@ -198,10 +199,10 @@ object Core : Host {
 
     // ---------- Kısayollar ----------
 
-    fun sendClipboardText(text: String?): Boolean {
+    fun sendClipboardText(text: String?, force: Boolean = false): Boolean {
         val n = node ?: return false
         if (text.isNullOrEmpty()) return false
-        return n.sendClipboard(text)
+        return if (force) n.sendClipboardForce(text) else n.sendClipboard(text)
     }
 
     fun sendFiles(files: List<FileSource>): Int {

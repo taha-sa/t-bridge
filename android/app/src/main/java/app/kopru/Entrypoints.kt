@@ -44,6 +44,7 @@ class ClipReadActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Core.start()
         KopruService.start(this)
     }
 
@@ -51,12 +52,22 @@ class ClipReadActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || done) return
         done = true
+        // Android 12+ / HyperOS'ta odak ClipboardService'e ilk karede henüz yansımamış olabilir; kısa bekleme + yedek deneme.
+        window.decorView.postDelayed({ tryReadAndSend(retry = true) }, 80L)
+    }
+
+    private fun tryReadAndSend(retry: Boolean) {
+        if (isFinishing || isDestroyed) return
         val cm = getSystemService(ClipboardManager::class.java)
         val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrEmpty() && retry) {
+            window.decorView.postDelayed({ tryReadAndSend(retry = false) }, 160L)
+            return
+        }
         val msg = when {
             text.isNullOrEmpty() -> getString(R.string.clip_empty)
             Core.node == null || !Core.isConnected() -> getString(R.string.clip_not_connected)
-            Core.sendClipboardText(text) -> getString(R.string.clip_sent)
+            Core.sendClipboardText(text, force = true) -> getString(R.string.clip_sent)
             else -> getString(R.string.clip_already_sent)
         }
         Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
@@ -139,7 +150,7 @@ class ShareActivity : Activity() {
                 } else {
                     when {
                         !Core.isConnected() -> getString(R.string.clip_not_connected)
-                        Core.sendClipboardText(text!!) -> getString(R.string.share_text_sent)
+                        Core.sendClipboardText(text!!, force = true) -> getString(R.string.share_text_sent)
                         else -> getString(R.string.clip_already_sent)
                     }
                 }

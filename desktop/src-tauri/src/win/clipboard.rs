@@ -1,7 +1,10 @@
 //! Windows panosu: olay tabanlı dinleme (AddClipboardFormatListener), metin okuma/yazma.
 //! Sürekli yoklama yok; boşta CPU ≈ 0.
 use std::{
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicIsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -28,11 +31,18 @@ use windows::{
 
 type Callback = Box<dyn Fn() + Send + Sync>;
 static ON_CHANGE: OnceLock<Callback> = OnceLock::new();
+/// Pano sahipliği için gizli pencere tanıtıcısı (Win32'de SetClipboardData için geçerli HWND gerekir).
+static CLIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn owner_hwnd() -> Option<HWND> {
+    let raw = CLIP_HWND.load(Ordering::Acquire);
+    (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
+}
 
 /// Pano açık tutulan başka bir uygulama yüzünden kısa süreli başarısızlıklara karşı tekrar dener.
-fn open() -> bool {
+fn open(owner: Option<HWND>) -> bool {
     for _ in 0..20 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             return true;
         }
         thread::sleep(Duration::from_millis(10));
@@ -49,7 +59,7 @@ fn excluded() -> bool {
 }
 
 pub fn get_text() -> Option<String> {
-    if !open() {
+    if !open(owner_hwnd()) {
         return None;
     }
     let out = unsafe {
@@ -87,7 +97,7 @@ pub fn set_text(s: &str) -> bool {
     // Windows panosu satır sonu olarak CRLF bekler.
     let normalized = s.replace("\r\n", "\n").replace('\n', "\r\n");
     let wide: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
-    if !open() {
+    if !open(owner_hwnd()) {
         return false;
     }
     let ok = unsafe {
@@ -156,6 +166,7 @@ pub fn spawn_listener(on_change: impl Fn() + Send + Sync + 'static) {
                 log::warn!("pano penceresi oluşturulamadı");
                 return;
             };
+            CLIP_HWND.store(hwnd.0 as isize, Ordering::Release);
             if AddClipboardFormatListener(hwnd).is_err() {
                 log::warn!("pano dinleyicisi eklenemedi");
                 return;

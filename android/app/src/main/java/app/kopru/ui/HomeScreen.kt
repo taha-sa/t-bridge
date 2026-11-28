@@ -177,7 +177,7 @@ private fun QuickActions(go: (Int) -> Unit) {
             val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
             val msg = when {
                 text.isNullOrEmpty() -> ctx.getString(R.string.home_toast_clip_empty)
-                Core.sendClipboardText(text) -> ctx.getString(R.string.home_toast_clip_sent)
+                Core.sendClipboardText(text, force = true) -> ctx.getString(R.string.home_toast_clip_sent)
                 else -> ctx.getString(R.string.home_toast_clip_dup)
             }
             Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()

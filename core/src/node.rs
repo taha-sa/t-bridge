@@ -14,7 +14,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{Notify, mpsc, oneshot},
     task::JoinSet,
     time::{sleep, timeout},
@@ -31,6 +30,10 @@ use crate::{
 };
 
 const CHUNK: usize = 256 * 1024;
+/// Disk okuma/yazma tamponu (Android MediaStore/FUSE ve Windows'ta syscall sayısını azaltır).
+const IO_BUF: usize = 2 * 1024 * 1024;
+/// Ağ ile disk boru hattı arasında uçuşta tutulabilecek en çok blok sayısı (16 × 256 KB = 4 MB).
+const PIPE_DEPTH: usize = 16;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
 /// Bir kod bu kadar yanlış denemeden sonra geçersiz kılınır (PC yeni kod gösterir).
@@ -879,6 +882,7 @@ impl Inner {
         lk(&self.inc_open).clear();
         *lk(&self.screen_out) = None;
         *lk(&self.cam_out) = None;
+        *lk(&self.last_clip) = None;
         // Yarım kalan aktarımlar "sırada" görünür; bağlanınca devam eder.
         let ids: Vec<(Direction, u64)> = lk(&self.transfers)
             .values()
@@ -902,7 +906,7 @@ impl Inner {
     async fn dispatch(self: &Arc<Self>, s: &Arc<Session>, m: Msg) {
         match m {
             Msg::Clip { text } => {
-                *lk(&self.last_clip) = Some(blake3::hash(text.as_bytes()));
+                *lk(&self.last_clip) = Some(clip_hash(&text));
                 self.emit(Event::ClipboardReceived { text });
             }
             Msg::Battery { level, charging } => self.emit(Event::Battery { level, charging }),
@@ -996,15 +1000,23 @@ impl Inner {
     // ---------- Pano ----------
 
     pub fn send_clipboard(&self, text: String) -> bool {
+        self.send_clipboard_inner(text, false)
+    }
+
+    pub fn send_clipboard_force(&self, text: String) -> bool {
+        self.send_clipboard_inner(text, true)
+    }
+
+    fn send_clipboard_inner(&self, text: String, force: bool) -> bool {
         if text.is_empty() || text.len() > proto::MAX_CLIP {
             return false;
         }
         // Bağlı değilken kaydetme: bağlandıktan sonra aynı metin yeniden kopyalanınca gidebilsin.
         let Some(s) = self.session() else { return false };
-        let h = blake3::hash(text.as_bytes());
+        let h = clip_hash(&text);
         {
             let mut g = lk(&self.last_clip);
-            if *g == Some(h) {
+            if !force && *g == Some(h) {
                 return false;
             }
             *g = Some(h);
@@ -1305,14 +1317,15 @@ impl Inner {
         }
     }
 
-    async fn open_outgoing(&self, src: &FileSource) -> Result<tokio::fs::File> {
+    async fn open_outgoing(&self, src: &FileSource) -> Result<std::fs::File> {
         if self.cfg.download_dir.is_some() || cfg!(not(unix)) {
-            Ok(tokio::fs::File::open(&src.source).await.with_context(|| src.source.clone())?)
+            let source = src.source.clone();
+            tokio::task::spawn_blocking(move || std::fs::File::open(&source).with_context(|| source)).await?
         } else {
             let host = self.host.clone();
             let source = src.source.clone();
             let fd = tokio::task::spawn_blocking(move || host.open_outgoing(source)).await??;
-            Ok(tokio::fs::File::from_std(files::file_from_fd(fd)?))
+            files::file_from_fd(fd)
         }
     }
 
@@ -1328,7 +1341,7 @@ impl Inner {
         r
     }
 
-    async fn send_one_inner(&self, s: &Arc<Session>, item: &OutItem, ctl: &AtomicU8) -> Result<()> {
+    async fn send_one_inner(&self, s: &Arc<Session>, item: &OutItem, ctl: &Arc<AtomicU8>) -> Result<()> {
         let id = item.id;
         let size = item.src.size;
         let (atx, arx) = oneshot::channel();
@@ -1357,20 +1370,63 @@ impl Inner {
             Accept::Failed(detail) => bail!("alıcı reddetti: {}", detail.unwrap_or_default()),
         };
 
-        let mut file = self.open_outgoing(&item.src).await?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; CHUNK];
-        // Devam: önceki kısmın hash'ini yerelde hesapla (ağdan geçmez).
-        let mut pos = 0u64;
-        while pos < offset {
-            let want = ((offset - pos) as usize).min(CHUNK);
-            let n = file.read(&mut buf[..want]).await?;
-            if n == 0 {
-                bail!("dosya kısalmış");
+        let file = self.open_outgoing(&item.src).await?;
+        let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
+        let (ret_tx, mut ret_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH + 2);
+        let ctl_r = ctl.clone();
+        // Disk okuma + blake3 ayrı iş parçacığında; ağ yazımıyla paralel akar.
+        let reader_task = tokio::task::spawn_blocking(move || -> Result<Option<blake3::Hash>> {
+            use std::io::Read;
+            let mut reader = std::io::BufReader::with_capacity(IO_BUF, file);
+            let mut hasher = blake3::Hasher::new();
+            let mut pos = 0u64;
+            if offset > 0 {
+                let mut skip_buf = vec![0u8; CHUNK];
+                while pos < offset {
+                    if ctl_r.load(Ordering::Relaxed) != RUN {
+                        return Ok(None);
+                    }
+                    let want = ((offset - pos) as usize).min(CHUNK);
+                    let n = reader.read(&mut skip_buf[..want])?;
+                    if n == 0 {
+                        bail!("dosya kısalmış");
+                    }
+                    hasher.update(&skip_buf[..n]);
+                    pos += n as u64;
+                }
             }
-            hasher.update(&buf[..n]);
-            pos += n as u64;
-        }
+            loop {
+                if ctl_r.load(Ordering::Relaxed) != RUN {
+                    return Ok(None);
+                }
+                let mut buf = ret_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(CHUNK));
+                buf.resize(CHUNK, 0);
+                let mut filled = 0usize;
+                while filled < CHUNK {
+                    let n = reader.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
+                    break;
+                }
+                if pos + filled as u64 > size {
+                    bail!("dosya gönderim sırasında büyüdü");
+                }
+                hasher.update(&buf[..filled]);
+                pos += filled as u64;
+                buf.truncate(filled);
+                if data_tx.blocking_send(buf).is_err() {
+                    return Ok(None);
+                }
+            }
+            if pos != size {
+                bail!("dosya boyutu değişti ({pos} / {size})");
+            }
+            Ok(Some(hasher.finalize()))
+        });
 
         let (rtx, rrx) = oneshot::channel();
         lk(&self.pending_result).insert(id, rtx);
@@ -1379,48 +1435,83 @@ impl Inner {
         let mut done = offset;
         let mut tick = Instant::now();
         let mut tick_bytes = done;
+        let mut ema_speed = 0u64;
         self.patch_transfer(Direction::Outgoing, id, |t| t.done = done);
-        loop {
+        while let Some(buf) = data_rx.recv().await {
             match ctl.load(Ordering::SeqCst) {
                 RUN => {}
                 PAUSE => {
                     let _ = stream.reset(RESET_PAUSE.into());
+                    drop(data_rx);
+                    let _ = reader_task.await;
                     lk(&self.pending_result).remove(&id);
                     return Ok(());
                 }
                 _ => {
                     let _ = stream.reset(RESET_CANCEL.into());
+                    drop(data_rx);
+                    let _ = reader_task.await;
                     lk(&self.pending_result).remove(&id);
                     return Ok(());
                 }
             }
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
+            let n = buf.len();
+            if let Err(e) = stream.write_all(&buf).await {
+                drop(data_rx);
+                let _ = reader_task.await;
+                return Err(intr(e));
             }
-            if done + n as u64 > size {
-                let _ = stream.reset(RESET_CANCEL.into());
-                bail!("dosya gönderim sırasında büyüdü");
-            }
-            hasher.update(&buf[..n]);
-            stream.write_all(&buf[..n]).await.map_err(intr)?;
+            let _ = ret_tx.try_send(buf);
             done += n as u64;
             let el = tick.elapsed();
             if el >= PROGRESS_EVERY {
-                let speed = ((done - tick_bytes) as f64 / el.as_secs_f64()) as u64;
+                let inst = ((done - tick_bytes) as f64 / el.as_secs_f64()) as u64;
+                ema_speed = smooth_speed(ema_speed, inst);
                 tick = Instant::now();
                 tick_bytes = done;
                 self.patch_transfer(Direction::Outgoing, id, |t| {
                     t.done = done;
-                    t.speed = speed;
+                    t.speed = ema_speed;
                 });
             }
         }
+        // Son kez duraklat/iptal denetimi (okuyucu ctl nedeniyle erken çıktıysa).
+        match ctl.load(Ordering::SeqCst) {
+            PAUSE => {
+                let _ = stream.reset(RESET_PAUSE.into());
+                let _ = reader_task.await;
+                lk(&self.pending_result).remove(&id);
+                return Ok(());
+            }
+            CANCEL => {
+                let _ = stream.reset(RESET_CANCEL.into());
+                let _ = reader_task.await;
+                lk(&self.pending_result).remove(&id);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let hash = match reader_task.await {
+            Ok(Ok(Some(h))) => h,
+            Ok(Ok(None)) => {
+                let _ = stream.reset(RESET_CANCEL.into());
+                lk(&self.pending_result).remove(&id);
+                return Ok(());
+            }
+            Ok(Err(e)) => {
+                let _ = stream.reset(RESET_CANCEL.into());
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = stream.reset(RESET_CANCEL.into());
+                return Err(e.into());
+            }
+        };
         if done != size {
             let _ = stream.reset(RESET_CANCEL.into());
             bail!("dosya boyutu değişti ({done} / {size})");
         }
-        stream.write_all(hasher.finalize().as_bytes()).await.map_err(intr)?;
+        stream.write_all(hash.as_bytes()).await.map_err(intr)?;
         stream.finish().map_err(intr)?;
         self.patch_transfer(Direction::Outgoing, id, |t| {
             t.done = done;
@@ -1811,63 +1902,130 @@ impl Inner {
 
     /// Ok(true): tamam ve doğrulandı; Ok(false): hash uyuşmadı; Err: kesildi.
     async fn receive_body(&self, recv: &mut RecvStream, file: std::fs::File, size: u64, offset: u64, id: u64, ctl: &AtomicU8) -> Result<bool> {
-        let mut file = tokio::fs::File::from_std(file);
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; CHUNK];
-        file.seek(std::io::SeekFrom::Start(0)).await?;
-        let mut pos = 0u64;
-        while pos < offset {
-            let want = ((offset - pos) as usize).min(CHUNK);
-            let n = file.read(&mut buf[..want]).await?;
-            if n == 0 {
-                bail!("yarım dosya kısalmış");
-            }
-            hasher.update(&buf[..n]);
-            pos += n as u64;
+        enum WriteMsg {
+            Data(Vec<u8>),
+            Finish,
         }
-        file.set_len(offset).await?;
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let (data_tx, mut data_rx) = mpsc::channel::<WriteMsg>(PIPE_DEPTH);
+        let (ret_tx, mut ret_rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH + 2);
+        // Disk yazımı + blake3 tek bloklayıcı iş parçacığında 2 MB tamponla akar; ağ okuması disk beklemez.
+        let writer_task = tokio::task::spawn_blocking(move || -> Result<Option<blake3::Hash>> {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut file = file;
+            let mut hasher = blake3::Hasher::new();
+            file.seek(SeekFrom::Start(0))?;
+            if offset > 0 {
+                let mut reader = std::io::BufReader::with_capacity(IO_BUF, &mut file);
+                let mut skip_buf = vec![0u8; CHUNK];
+                let mut pos = 0u64;
+                while pos < offset {
+                    let want = ((offset - pos) as usize).min(CHUNK);
+                    let n = reader.read(&mut skip_buf[..want])?;
+                    if n == 0 {
+                        bail!("yarım dosya kısalmış");
+                    }
+                    hasher.update(&skip_buf[..n]);
+                    pos += n as u64;
+                }
+            }
+            file.set_len(offset)?;
+            file.seek(SeekFrom::Start(offset))?;
+            let mut writer = std::io::BufWriter::with_capacity(IO_BUF, file);
+            while let Some(msg) = data_rx.blocking_recv() {
+                match msg {
+                    WriteMsg::Data(buf) => {
+                        hasher.update(&buf);
+                        writer.write_all(&buf)?;
+                        let _ = ret_tx.try_send(buf);
+                    }
+                    WriteMsg::Finish => {
+                        writer.flush()?;
+                        let file = writer.into_inner().map_err(|e| e.into_error())?;
+                        file.sync_all()?;
+                        drop(file);
+                        return Ok(Some(hasher.finalize()));
+                    }
+                }
+            }
+            let _ = writer.flush();
+            Ok(None)
+        });
+
         let mut done = offset;
         let mut tick = Instant::now();
         let mut tick_bytes = done;
+        let mut ema_speed = 0u64;
         while done < size {
-            if ctl.load(Ordering::SeqCst) != RUN {
-                file.flush().await?;
-                bail!("durduruldu");
-            }
             let want = ((size - done) as usize).min(CHUNK);
-            let n = match recv.read(&mut buf[..want]).await {
-                Ok(Some(n)) => n,
-                Ok(None) => {
-                    file.flush().await?;
-                    bail!("akış erken bitti");
+            let mut buf = ret_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(CHUNK));
+            buf.resize(want, 0);
+            let mut filled = 0usize;
+            while filled < want {
+                if ctl.load(Ordering::SeqCst) != RUN {
+                    if filled > 0 {
+                        buf.truncate(filled);
+                        let _ = data_tx.send(WriteMsg::Data(buf)).await;
+                    }
+                    drop(data_tx);
+                    let _ = writer_task.await;
+                    bail!("durduruldu");
                 }
-                Err(e) => {
-                    file.flush().await?;
-                    return Err(e.into());
+                let n = match recv.read(&mut buf[filled..want]).await {
+                    Ok(Some(n)) => n,
+                    Ok(None) => {
+                        if filled > 0 {
+                            buf.truncate(filled);
+                            let _ = data_tx.send(WriteMsg::Data(buf)).await;
+                        }
+                        drop(data_tx);
+                        let _ = writer_task.await;
+                        bail!("akış erken bitti");
+                    }
+                    Err(e) => {
+                        if filled > 0 {
+                            buf.truncate(filled);
+                            let _ = data_tx.send(WriteMsg::Data(buf)).await;
+                        }
+                        drop(data_tx);
+                        let _ = writer_task.await;
+                        return Err(e.into());
+                    }
+                };
+                filled += n;
+                done += n as u64;
+                let el = tick.elapsed();
+                if el >= PROGRESS_EVERY {
+                    let inst = ((done - tick_bytes) as f64 / el.as_secs_f64()) as u64;
+                    ema_speed = smooth_speed(ema_speed, inst);
+                    tick = Instant::now();
+                    tick_bytes = done;
+                    self.patch_transfer(Direction::Incoming, id, |t| {
+                        t.done = done;
+                        t.speed = ema_speed;
+                        t.state = TransferState::Active;
+                    });
                 }
-            };
-            hasher.update(&buf[..n]);
-            file.write_all(&buf[..n]).await?;
-            done += n as u64;
-            let el = tick.elapsed();
-            if el >= PROGRESS_EVERY {
-                let speed = ((done - tick_bytes) as f64 / el.as_secs_f64()) as u64;
-                tick = Instant::now();
-                tick_bytes = done;
-                self.patch_transfer(Direction::Incoming, id, |t| {
-                    t.done = done;
-                    t.speed = speed;
-                    t.state = TransferState::Active;
-                });
+            }
+            if data_tx.send(WriteMsg::Data(buf)).await.is_err() {
+                drop(data_tx);
+                writer_task.await??;
+                bail!("disk yazıcısı kapandı");
             }
         }
         let mut trailer = [0u8; 32];
-        recv.read_exact(&mut trailer).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        Ok(hasher.finalize().as_bytes() == &trailer)
+        if let Err(e) = recv.read_exact(&mut trailer).await {
+            drop(data_tx);
+            let _ = writer_task.await;
+            return Err(e.into());
+        }
+        if data_tx.send(WriteMsg::Finish).await.is_err() {
+            drop(data_tx);
+            writer_task.await??;
+            bail!("disk yazıcısı kapandı");
+        }
+        drop(data_tx);
+        let hash = writer_task.await??.ok_or_else(|| anyhow!("yazıcı erken kapandı"))?;
+        Ok(hash.as_bytes() == &trailer)
     }
 
     pub fn shutdown(&self) {
@@ -1927,6 +2085,23 @@ fn sanitize_peer_id(raw: &str, fp: &str) -> String {
         fp.chars().take(16).collect()
     } else {
         clean
+    }
+}
+
+fn clip_hash(text: &str) -> blake3::Hash {
+    // Windows panosu CRLF yazar; satır sonu farkı döngü yaratmasın diye LF'ye indirgenir.
+    if text.contains('\r') {
+        blake3::hash(text.replace("\r\n", "\n").as_bytes())
+    } else {
+        blake3::hash(text.as_bytes())
+    }
+}
+
+fn smooth_speed(prev: u64, inst: u64) -> u64 {
+    if prev == 0 {
+        inst
+    } else {
+        (prev.saturating_mul(65) + inst.saturating_mul(35)) / 100
     }
 }
 

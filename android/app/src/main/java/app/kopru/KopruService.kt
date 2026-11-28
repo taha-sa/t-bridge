@@ -225,8 +225,7 @@ class KopruService : Service() {
         val active = Core.activeTransfers()
         if (active && wakeLock == null) {
             val wm = applicationContext.getSystemService(WifiManager::class.java)
-            @Suppress("DEPRECATION")
-            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "kopru-transfer")?.apply { setReferenceCounted(false); acquire() }
+            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "kopru-transfer")?.apply { setReferenceCounted(false); acquire() }
             wakeLock = getSystemService(PowerManager::class.java)
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kopru:transfer")?.apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
         } else if (!active) {
@@ -259,7 +258,7 @@ class KopruService : Service() {
         val uri = IncomingFiles.findByPath(path)
         val name = t.name.substringAfterLast('/')
         val autoOpen = uri != null && ViewerLink.consumeOpen(name)
-        if (autoOpen) runCatching { ViewerLink.open(this, uri!!, name) }   // arka plandaysa Android engelleyebilir: bildirim yedek
+        if (autoOpen) runCatching { ViewerLink.open(this, uri, name) }   // arka plandaysa Android engelleyebilir: bildirim yedek
         val view = uri?.let {
             val i = if (autoOpen) ViewerLink.openIntent(this, it, name) else Intent(Intent.ACTION_VIEW).setDataAndType(it, contentResolver.getType(it) ?: "*/*")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
