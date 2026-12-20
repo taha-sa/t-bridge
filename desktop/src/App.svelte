@@ -393,4 +393,15 @@
     background: var(--gold-hi);
     box-shadow: 0 0 8px var(--gold);
   }
+  @media (max-width: 920px) {
+    nav {
+      width: 196px;
+    }
+    main {
+      padding: 6px 18px 24px;
+    }
+    .toastwrap {
+      left: 196px;
+    }
+  }
 </style>

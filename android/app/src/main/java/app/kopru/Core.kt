@@ -232,6 +232,16 @@ object Core : Host {
         n.rescan()
     }
 
+    /**
+     * Ağ değişimini çekirdeğe bildirir (bağlı görünse bile: zombi QUIC soketi olabilir).
+     * Çekirdek UDP soketini yeniden bağlar, bayat oturumu kapatır ve mDNS taramasını yeniler.
+     */
+    fun refreshNetwork() {
+        val n = node ?: return
+        KopruService.holdMulticast(true)
+        n.refreshNetwork()
+    }
+
     @Suppress("unused")
     private fun dirName(d: Direction) = d.name
 }

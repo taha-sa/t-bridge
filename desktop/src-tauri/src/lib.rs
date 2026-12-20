@@ -64,11 +64,12 @@ pub fn show_main(app: &AppHandle) {
 
 fn build_tray_menu<M: Manager<tauri::Wry>>(app: &M) -> tauri::Result<Menu<tauri::Wry>> {
     let open = MenuItem::with_id(app, "open", i18n::t("tray.open"), true, None::<&str>)?;
+    let refresh = MenuItem::with_id(app, "refresh", i18n::t("tray.refresh"), true, None::<&str>)?;
     let ring = MenuItem::with_id(app, "ring", i18n::t("tray.ring"), true, None::<&str>)?;
     let send = MenuItem::with_id(app, "send", i18n::t("tray.send"), true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", i18n::t("tray.quit"), true, None::<&str>)?;
-    Menu::with_items(app, &[&open, &send, &ring, &sep, &quit])
+    Menu::with_items(app, &[&open, &send, &ring, &refresh, &sep, &quit])
 }
 
 /// Dil değişince tepsi menüsünü yeni dille yeniden kurar.
@@ -87,6 +88,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show_main(app),
+            "refresh" => {
+                if let Some(n) = app.state::<Arc<Shared>>().node() {
+                    n.refresh_network();
+                }
+            }
             "ring" => {
                 if let Some(n) = app.state::<Arc<Shared>>().node() {
                     n.send_phone(kopru_core::PhoneCommand::Ring { on: true });
@@ -164,6 +170,7 @@ pub fn run() {
             diag::crash_dismiss,
             diag::report_manual,
             commands::pairing,
+            commands::refresh_network,
             commands::unpair,
             commands::revoke_screen_allowed,
             commands::send_paths,

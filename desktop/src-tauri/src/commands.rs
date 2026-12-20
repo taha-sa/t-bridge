@@ -85,7 +85,7 @@ pub struct Pairing {
 #[tauri::command]
 pub fn pairing(s: S<'_>) -> Result<Pairing, String> {
     let info = node(&s)?.pairing_info();
-    let svg = qrcode::QrCode::with_error_correction_level(info.uri.as_bytes(), qrcode::EcLevel::M)
+    let mut svg = qrcode::QrCode::with_error_correction_level(info.uri.as_bytes(), qrcode::EcLevel::M)
         .map_err(|e| e.to_string())?
         .render::<qrcode::render::svg::Color>()
         .min_dimensions(240, 240)
@@ -93,7 +93,16 @@ pub fn pairing(s: S<'_>) -> Result<Pairing, String> {
         .dark_color(qrcode::render::svg::Color("#000000"))
         .light_color(qrcode::render::svg::Color("#ffffff"))
         .build();
+    if !svg.contains("shape-rendering=") {
+        svg = svg.replacen("<svg ", "<svg shape-rendering=\"crispEdges\" ", 1);
+    }
     Ok(Pairing { code: info.code, svg, addrs: info.addrs, name: info.name })
+}
+
+#[tauri::command]
+pub fn refresh_network(s: S<'_>) -> Result<(), String> {
+    node(&s)?.refresh_network();
+    Ok(())
 }
 
 #[tauri::command]

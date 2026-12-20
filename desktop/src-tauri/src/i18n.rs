@@ -12,6 +12,7 @@ static LANG: AtomicU8 = AtomicU8::new(EN);
 /// Metin tablosu: anahtar → [TR, EN, DE]. `{ad}` yer tutucuları `tf` ile doldurulur.
 const TABLE: &[(&str, [&str; 3])] = &[
     ("tray.open", ["T-Bridge'i aç", "Open T-Bridge", "T-Bridge öffnen"]),
+    ("tray.refresh", ["Bağlantıyı yenile", "Refresh connection", "Verbindung aktualisieren"]),
     ("tray.ring", ["Telefonu çaldır", "Ring phone", "Smartphone klingeln lassen"]),
     ("tray.send", ["Dosya gönder…", "Send files…", "Dateien senden…"]),
     ("tray.quit", ["Çıkış", "Exit", "Beenden"]),

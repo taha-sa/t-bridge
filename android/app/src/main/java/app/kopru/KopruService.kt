@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -123,11 +124,38 @@ class KopruService : Service() {
         override fun onReceive(c: Context, i: Intent) = sendBattery(i)
     }
 
+    private var lastNetwork: Network? = null
+    private var lastIpv4s: Set<String> = emptySet()
+
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            // Yeni ağda eski tarama soketleri işe yaramaz: MulticastLock ile taramayı baştan başlat.
+            // Yeni ağda zombi QUIC soketi "bağlı" görünebilir: koşulsuz ağ yenileme tetikle.
+            lastNetwork = network
             mainHandler.post {
-                if (!Core.isConnected()) Core.rescan()
+                Core.refreshNetwork()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (network == lastNetwork) {
+                lastNetwork = null
+                lastIpv4s = emptySet()
+            }
+            mainHandler.post {
+                Core.refreshNetwork()
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+            val ipv4s = lp.linkAddresses
+                .mapNotNull { la -> la.address.takeIf { it is java.net.Inet4Address }?.hostAddress }
+                .toSet()
+            if (network != lastNetwork || ipv4s != lastIpv4s) {
+                lastNetwork = network
+                lastIpv4s = ipv4s
+                mainHandler.post {
+                    Core.refreshNetwork()
+                }
             }
         }
     }

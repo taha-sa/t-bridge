@@ -165,6 +165,11 @@ impl Node {
         self.inner.rescan()
     }
 
+    /// Ağ değişimini işler: sunucuda mDNS ilanını yeniler; istemcide UDP soketini yeniden bağlar ve tarama açar.
+    pub fn refresh_network(&self) {
+        self.inner.refresh_network()
+    }
+
     /// Yerel panodaki metni gönderir. Aynı metin tekrar gönderilmez (döngü önleme).
     pub fn send_clipboard(&self, text: String) -> bool {
         self.inner.send_clipboard(text)

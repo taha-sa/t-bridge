@@ -42,9 +42,14 @@ const PAIR_BACKOFF_BASE: Duration = Duration::from_secs(30);
 const PAIR_BACKOFF_CAP: Duration = Duration::from_secs(600);
 /// mDNS tarama penceresi: tetiklenince bu süre açık kalır, sonra daemon kapanır (pil).
 const SCAN_WINDOW: Duration = Duration::from_secs(25);
-/// Sessiz doğrudan denemeler (tarama/mDNS yok, arayüz durumu değişmez): artan aralık, üst sınır 2 dk.
-const SILENT_FIRST: Duration = Duration::from_secs(2);
-const SILENT_MAX: Duration = Duration::from_secs(120);
+/// Sessiz yeniden deneme başarısızlıkları art arda bu sayıya ulaşınca kısa mDNS taraması açılır.
+const AUTO_RESCAN_AFTER_FAILS: u32 = 3;
+const AUTO_RESCAN_WINDOW: Duration = Duration::from_secs(10);
+/// Sunucu: yerel IPv4 değişikliklerini denetleme aralığı.
+const IFACE_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+/// Sessiz doğrudan denemeler (tarama/mDNS yok, arayüz durumu değişmez): artan aralık, üst sınır 30 sn.
+const SILENT_FIRST: Duration = Duration::from_secs(1);
+const SILENT_MAX: Duration = Duration::from_secs(30);
 /// Tek adres için el sıkışma zaman aşımı.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Adresler yarışır; her sonraki adres bu kadar geç başlar (aynı bilgisayarın iki adresinin
@@ -418,10 +423,28 @@ impl Inner {
         let port = ep.local_addr()?.port();
         *lk(&self.port) = port;
         *lk(&self.endpoint) = Some(ep.clone());
-        match Advertiser::start(&self.ident.id, &self.cfg.device_name, &self.fp, port) {
-            Ok(a) => *lk(&self.advertiser) = Some(a),
-            Err(e) => log::warn!("mDNS ilanı başlatılamadı: {e:#}"),
-        }
+        self.restart_advertiser();
+        let initial_ips = discovery::local_ipv4s();
+        let me_watch = self.clone();
+        self.rt.spawn(async move {
+            let mut last_ips = initial_ips;
+            while !me_watch.stopped.load(Ordering::SeqCst) {
+                sleep(IFACE_WATCH_INTERVAL).await;
+                if me_watch.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let me_ips = me_watch.clone();
+                let Ok(cur) = tokio::task::spawn_blocking(discovery::local_ipv4s).await else {
+                    continue;
+                };
+                if cur != last_ips && !me_ips.stopped.load(Ordering::SeqCst) {
+                    log::info!("yerel IPv4 listesi değişti ({:?} -> {:?}), mDNS ilanı yenileniyor", last_ips, cur);
+                    last_ips = cur;
+                    let me_adv = me_ips.clone();
+                    let _ = tokio::task::spawn_blocking(move || me_adv.restart_advertiser()).await;
+                }
+            }
+        });
         let me = self.clone();
         self.rt.spawn(async move {
             while let Some(inc) = ep.accept().await {
@@ -434,6 +457,22 @@ impl Inner {
             }
         });
         Ok(())
+    }
+
+    fn restart_advertiser(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let port = self.port();
+        if port == 0 {
+            return;
+        }
+        // Önce eski ilanı kapat ki aynı servis adında çakışma olmasın.
+        *lk(&self.advertiser) = None;
+        match Advertiser::start(&self.ident.id, &self.cfg.device_name, &self.fp, port) {
+            Ok(a) => *lk(&self.advertiser) = Some(a),
+            Err(e) => log::warn!("mDNS ilanı başlatılamadı: {e:#}"),
+        }
     }
 
     async fn handle_incoming(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
@@ -577,7 +616,12 @@ impl Inner {
     /// kullanıcı istedi, eşleştirme kartı açıldı). Pencere bitince tarayıcı kapanır; durum sabit kalır.
     /// Bağlıyken yalnızca dürter. Ayrıca hemen (tarama beklemeden) bilinen adreslere görünür deneme yapılır.
     pub fn rescan(self: &Arc<Self>) {
-        if self.cfg.role != Role::Client || self.session().is_some() {
+        let window = *lk(&self.scan_window);
+        self.rescan_with_window(window, false);
+    }
+
+    fn rescan_with_window(self: &Arc<Self>, window: Duration, force: bool) {
+        if self.cfg.role != Role::Client || (!force && self.session().is_some()) {
             self.nudge.notify_one();
             return;
         }
@@ -586,7 +630,7 @@ impl Inner {
         let me = self.clone();
         self.rt.spawn_blocking(move || {
             // Bu arada yeni bir tarama/durdurma geldiyse ya da bağlandıysa vazgeç.
-            if me.scan_gen.load(Ordering::SeqCst) != gn || me.session().is_some() {
+            if me.scan_gen.load(Ordering::SeqCst) != gn || (!force && me.session().is_some()) {
                 return;
             }
             *lk(&me.browser) = None;
@@ -597,7 +641,6 @@ impl Inner {
                 me.emit(Event::Scanning { on: true });
             }
             me.nudge.notify_one();
-            let window = *lk(&me.scan_window);
             let me2 = me.clone();
             me.rt.spawn(async move {
                 sleep(window).await;
@@ -606,6 +649,44 @@ impl Inner {
                 }
             });
         });
+    }
+
+    /// Ağ değişti veya kullanıcı elle yenileme istedi:
+    /// - Sunucu: mDNS ilanını mevcut port ve arayüzlerle yeniden kaydet.
+    /// - İstemci: QUIC UDP soketini yeni `0.0.0.0:0` soketine bağla, bayat oturumu kapat,
+    ///   bekleme süresini sıfırla ve taze mDNS taraması başlat.
+    pub fn refresh_network(self: &Arc<Self>) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.cfg.role {
+            Role::Server => {
+                let me = self.clone();
+                self.rt.spawn_blocking(move || {
+                    me.restart_advertiser();
+                });
+            }
+            Role::Client => {
+                let _guard = self.rt.enter();
+                if let Some(ep) = lk(&self.endpoint).clone() {
+                    match std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))) {
+                        Ok(sock) => {
+                            if let Err(e) = ep.rebind(sock) {
+                                log::warn!("UDP soketi yeniden bağlanamadı: {e:#}");
+                            }
+                        }
+                        Err(e) => log::warn!("yeni UDP soketi açılamadı: {e:#}"),
+                    }
+                }
+                if let Some(s) = self.session() {
+                    s.conn.close(0u32.into(), b"network_refresh");
+                }
+                self.loud.store(true, Ordering::Relaxed);
+                let window = *lk(&self.scan_window);
+                self.rescan_with_window(window, true);
+                self.nudge.notify_one();
+            }
+        }
     }
 
     /// Taramayı hemen kapatır (pencere bitti ya da bağlandı) ve bekleyen zamanlayıcıları geçersiz kılar.
@@ -648,6 +729,7 @@ impl Inner {
 
     async fn client_loop(self: Arc<Self>, ep: Endpoint) {
         let mut backoff = SILENT_FIRST;
+        let mut fail_streak: u32 = 0;
         while !self.stopped.load(Ordering::SeqCst) {
             // Bekleyen eşleştirme isteği öncelikli (kullanıcı tetikledi: görünür).
             let pending = lk(&self.pending_pair).take();
@@ -659,6 +741,7 @@ impl Inner {
                         self.emit(Event::Paired { peer: peer.clone() });
                         self.run_client_session(peer, conn, send, recv, caps).await;
                         backoff = SILENT_FIRST;
+                        fail_streak = 0;
                         continue;
                     }
                     Err(e) => {
@@ -672,6 +755,7 @@ impl Inner {
                 // Eşleşmiş bilgisayar yok: denenecek bir şey yok, yalnızca tetikleyici bekle.
                 self.nudge.notified().await;
                 backoff = SILENT_FIRST;
+                fail_streak = 0;
                 continue;
             }
             // Bu turdan önce birikmiş dürtmeyi tüket; tur sırasında gelenler bir sonraki turu hemen başlatır.
@@ -699,9 +783,16 @@ impl Inner {
             }
             if connected {
                 backoff = SILENT_FIRST;
+                fail_streak = 0;
                 // Oturum bitişinde bırakılan dürtmeyi tüket (aynı kopuş için ikinci deneme olmasın).
                 let _ = timeout(Duration::ZERO, self.nudge.notified()).await;
                 continue;
+            }
+            fail_streak = fail_streak.saturating_add(1);
+            if fail_streak >= AUTO_RESCAN_AFTER_FAILS && !self.is_scanning() {
+                fail_streak = 0;
+                log::info!("{AUTO_RESCAN_AFTER_FAILS} ardışık başarısız deneme; kısa mDNS yenileme başlatılıyor");
+                self.rescan_with_window(AUTO_RESCAN_WINDOW, false);
             }
             if loud {
                 self.set_state(ConnState::Disconnected);

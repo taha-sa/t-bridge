@@ -14,6 +14,7 @@
   let issued = $state(0)
   let now = $state(Date.now())
   let showPair = $state(false)
+  let zoomQr = $state(false)
   let ticker: ReturnType<typeof setInterval> | undefined
   let refreshing = false
   let seenCodeRev = app.codeRev
@@ -50,7 +51,17 @@
 
   function closePairing() {
     showPair = false
+    zoomQr = false
     clearInterval(ticker)
+  }
+
+  async function refreshNet() {
+    await call('refresh_network')
+    flash(t('home.refreshed'))
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && zoomQr) zoomQr = false
   }
 
   $effect(() => {
@@ -108,6 +119,8 @@
   const mmss = (n: number) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 <div class="page">
   <section class="card hero" class:gold={on}>
     <div class="glow" class:on></div>
@@ -135,6 +148,10 @@
       </button>
       <button onclick={() => go('remote')}><Icon name="remote" size={17} /> {t('nav.remote')}</button>
     </div>
+  {:else if paired}
+    <div class="actions rise">
+      <button onclick={refreshNet}><Icon name="refresh" size={17} /> {t('home.refreshNet')}</button>
+    </div>
   {/if}
 
   {#if !s.firewallOk}
@@ -161,13 +178,20 @@
   {#if showPair}
     <section class="card gold pair" in:fly={{ y: 12, duration: 300 }}>
       <div class="qrwrap">
-        <div class="qr">
+        <button
+          type="button"
+          class="qr"
+          aria-label={t('home.qrZoom')}
+          title={t('home.qrZoom')}
+          disabled={!pairing}
+          onclick={() => (zoomQr = true)}
+        >
           {#if pairing}
             {@html pairing.svg}
           {:else}
             <div class="qrph"></div>
           {/if}
-        </div>
+        </button>
         <div class="corner tl"></div>
         <div class="corner tr"></div>
         <div class="corner bl"></div>
@@ -281,6 +305,22 @@
       </div>
     </section>
   {/if}
+  {#if zoomQr && pairing}
+    <div
+      class="qr-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('home.qrZoom')}
+      tabindex="-1"
+      onclick={() => (zoomQr = false)}
+      onkeydown={(e) => e.key === 'Escape' && (zoomQr = false)}
+    >
+      <div class="qr-lightbox">
+        {@html pairing.svg}
+      </div>
+      <div class="qr-hint small">{t('home.qrZoomClose')}</div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -351,9 +391,11 @@
   }
   .pair {
     display: flex;
-    gap: 32px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: clamp(16px, 3vw, 32px);
     align-items: center;
-    padding: 28px;
+    padding: clamp(16px, 3vw, 28px);
   }
   .qrwrap {
     position: relative;
@@ -361,18 +403,61 @@
     flex: none;
   }
   .qr {
-    width: 236px;
-    height: 236px;
+    width: clamp(190px, 28vw, 240px);
+    height: auto;
+    aspect-ratio: 1 / 1;
     background: #fff;
+    border: none;
     border-radius: 18px;
-    padding: 8px;
+    padding: 12px;
     display: grid;
     place-items: center;
+    cursor: zoom-in;
     box-shadow: 0 20px 50px -18px rgba(227, 169, 43, 0.55);
+  }
+  .qr:hover:not(:disabled) {
+    background: #fff;
+    border-color: transparent;
+  }
+  .qr:disabled {
+    cursor: default;
   }
   .qr :global(svg) {
     width: 100%;
     height: 100%;
+    display: block;
+    shape-rendering: crispEdges;
+  }
+  .qr-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(0, 0, 0, 0.88);
+    backdrop-filter: blur(6px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 24px;
+    cursor: zoom-out;
+  }
+  .qr-lightbox {
+    width: min(76vmin, 440px);
+    aspect-ratio: 1 / 1;
+    background: #ffffff;
+    border-radius: 22px;
+    padding: 20px;
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+  }
+  .qr-lightbox :global(svg) {
+    width: 100%;
+    height: 100%;
+    display: block;
+    shape-rendering: crispEdges;
+  }
+  .qr-hint {
+    color: rgba(255, 255, 255, 0.72);
   }
   .qrph {
     width: 70%;
@@ -421,6 +506,10 @@
     border-top: none;
     border-radius: 0 0 10px 0;
   }
+  .steps {
+    min-width: 240px;
+    flex: 1 1 260px;
+  }
   .steps h2 {
     font-size: 21px;
     margin-bottom: 14px;
@@ -453,11 +542,11 @@
     margin-bottom: 14px;
   }
   .dg {
-    width: 46px;
-    height: 58px;
+    width: clamp(34px, 4.5vw, 46px);
+    height: clamp(44px, 5.5vw, 58px);
     display: grid;
     place-items: center;
-    font-size: 30px;
+    font-size: clamp(22px, 2.8vw, 30px);
     font-weight: 650;
     border-radius: 12px;
     background: var(--s3);
